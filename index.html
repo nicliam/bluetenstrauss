@@ -8,8 +8,9 @@
 <meta name="theme-color" content="#000000">
 <title>🌸</title>
 <!--
-  Online-Fassung (werkzeuge/online_bauen.py): das Geschenk liegt verschluesselt daneben (geschenk.bin). Erst mit der
-  richtigen PIN entschluesselt der Browser es (AES-GCM, Schluessel aus der PIN per PBKDF2) und zeigt es an.
+  Online-Fassung (werkzeuge/online_bauen.py): das Geschenk liegt verschluesselt daneben, gepackt (geschenk.bin) und fuer
+  aeltere Browser ohne DecompressionStream ungepackt (geschenk_roh.bin). Erst mit der richtigen PIN entschluesselt der
+  Browser es (AES-GCM, Schluessel aus der PIN per PBKDF2), entpackt es und zeigt es an.
 -->
 <style>
   * { box-sizing: border-box; }
@@ -42,29 +43,60 @@
 "use strict";
 (function () {
   const feld = document.getElementById("pin"), hinweis = document.getElementById("hinweis");
-  // das verschluesselte Geschenk laedt schon, waehrend die PIN eingegeben wird
-  const daten = fetch("geschenk.bin", { cache: "no-cache" }).then(r => {
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    return r.arrayBuffer();
-  });
-  daten.catch(() => {});
-  let pruefe = false;
+  // das verschluesselte Geschenk laedt schon, waehrend die PIN eingegeben wird: wo der Browser entpacken kann, die
+  // gepackte (kleinere) Fassung, sonst dieselbe ungepackt
+  const gepackt = "DecompressionStream" in window, datei = gepackt ? "geschenk.bin" : "geschenk_roh.bin";
+  let geladen = 0, gesamt = 0, pruefe = false, daten = laden();
+  function laden() {
+    geladen = 0; gesamt = 0;
+    const p = fetch(datei, { cache: "no-cache" }).then(async r => {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      gesamt = Number(r.headers.get("Content-Length")) || 0;
+      if (!r.body || !r.body.getReader) return new Uint8Array(await r.arrayBuffer());
+      const leser = r.body.getReader(), teile = [];
+      for (;;) {
+        const { done, value } = await leser.read();
+        if (done) break;
+        teile.push(value); geladen += value.length; fortschritt();
+      }
+      const alles = new Uint8Array(geladen);
+      let o = 0;
+      for (const t of teile) { alles.set(t, o); o += t.length; }
+      return alles;
+    });
+    p.catch(() => {});
+    return p;
+  }
+  function fortschritt() {   // (nur, waehrend jemand schon wartet)
+    if (pruefe && gesamt > 0 && geladen < gesamt) hinweis.textContent = "lädt … " + Math.min(99, Math.floor(100 * geladen / gesamt)) + " %";
+  }
+  async function holen() {   // die Daten; klappt es nicht (z.B. kurz kein Netz), gleich noch ein Versuch
+    try { return await daten; } catch (e) { daten = laden(); return await daten; }
+  }
+  async function entpacken(bytes) {
+    const strom = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return new Uint8Array(await new Response(strom).arrayBuffer());
+  }
 
   async function oeffnen(pin) {
     let buf;
-    try { buf = new Uint8Array(await daten); }
-    catch (e) { hinweis.textContent = "konnte nicht laden – bitte neu laden"; return false; }
-    // Aufbau: "GSK1", Runden (4 Byte), Salz (16), IV (12), dann die verschluesselten Daten (mit Pruefsumme)
+    fortschritt();
+    try { buf = await holen(); }
+    catch (e) { daten = laden(); return "netz"; }   // (beim naechsten Versuch wird neu geladen)
+    hinweis.textContent = "öffnet …";
+    // Aufbau: Kennung ("GSK2" gepackt, "GSK1" ungepackt), Runden (4 Byte), Salz (16), IV (12), dann die
+    // verschluesselten Daten (mit Pruefsumme)
     const kopf = new TextDecoder().decode(buf.subarray(0, 4));
-    if (kopf !== "GSK1") { hinweis.textContent = "konnte nicht laden – bitte neu laden"; return false; }
+    if (kopf !== "GSK1" && kopf !== "GSK2") { daten = laden(); return "netz"; }
     const runden = new DataView(buf.buffer, buf.byteOffset + 4, 4).getUint32(0);
     const salz = buf.subarray(8, 24), iv = buf.subarray(24, 36), inhalt = buf.subarray(36);
     const roh = await crypto.subtle.importKey("raw", new TextEncoder().encode(pin), "PBKDF2", false, ["deriveKey"]);
     const schluessel = await crypto.subtle.deriveKey({ name: "PBKDF2", salt: salz, iterations: runden, hash: "SHA-256" },
                                                      roh, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
     let klar;
-    try { klar = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, schluessel, inhalt); }
+    try { klar = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, schluessel, inhalt)); }
     catch (e) { return null; }   // falsche PIN
+    if (kopf === "GSK2") klar = await entpacken(klar);
     const html = new TextDecoder().decode(klar);
     document.body.classList.add("auf");
     await new Promise(r => setTimeout(r, 450));
@@ -76,17 +108,17 @@
     const pin = feld.value.replace(/\D/g, "");
     if (pin.length < 4 || pruefe) return;
     if (!window.crypto || !crypto.subtle) { hinweis.textContent = "dieser browser kann das leider nicht öffnen"; return; }
-    pruefe = true; feld.disabled = true; document.body.classList.remove("falsch");
+    // (die Tastatur zuklappen: sonst kann sie beim Oeffnen haengen bleiben oder das erste Bild verschieben)
+    pruefe = true; feld.disabled = true; feld.blur(); document.body.classList.remove("falsch");
     hinweis.textContent = "öffnet …";
     const ok = await oeffnen(pin);
-    if (ok) return;
-    pruefe = false; feld.disabled = false;
+    if (ok === true) return;
+    pruefe = false; feld.disabled = false; feld.value = "";
     if (ok === null) {
       void document.body.offsetWidth;   // (Wackeln neu starten)
       document.body.classList.add("falsch");
       hinweis.textContent = "nicht ganz – nochmal";
-      feld.value = "";
-    }
+    } else hinweis.textContent = "keine verbindung – bitte nochmal eingeben";
     feld.focus();
   }
 
