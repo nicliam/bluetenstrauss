@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow, noarchive, nosnippet, noimageindex">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#000000">
+<title>🌸</title>
+<!--
+  Online-Fassung (werkzeuge/online_bauen.py): das Geschenk liegt verschluesselt daneben (geschenk.bin). Erst mit der
+  richtigen PIN entschluesselt der Browser es (AES-GCM, Schluessel aus der PIN per PBKDF2) und zeigt es an.
+-->
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #000; color: #e8e4ff; overflow: hidden; }
+  body { height: 100vh; height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 22px;
+    font-family: "DejaVu Sans Mono", Menlo, Consolas, monospace; -webkit-text-size-adjust: 100%; text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent; padding: 16px; transition: opacity 0.6s ease; }
+  body.auf { opacity: 0; }
+  .blume { font-size: clamp(44px, 13vw, 72px); line-height: 1; animation: atmen 3.2s ease-in-out infinite; }
+  @keyframes atmen { 0%, 100% { transform: scale(1); opacity: 0.85; } 50% { transform: scale(1.06); opacity: 1; } }
+  label { font-size: 13px; color: #8c86b3; letter-spacing: 0.12em; }
+  input { width: 5.4em; font: 600 clamp(26px, 8vw, 34px) "DejaVu Sans Mono", Menlo, Consolas, monospace; letter-spacing: 0.45em;
+    text-indent: 0.45em; text-align: center; color: #e8e4ff; background: transparent; border: 0; border-bottom: 1px solid #3d3670;
+    border-radius: 0; padding: 4px 0 8px; outline: none; caret-color: #a35cff; }
+  input:focus { border-bottom-color: #a35cff; }
+  input:disabled { opacity: 0.5; }
+  .falsch input { animation: wackeln 0.42s ease; border-bottom-color: #ff4d6d; }
+  @keyframes wackeln { 20%, 60% { transform: translateX(-8px); } 40%, 80% { transform: translateX(8px); } }
+  #hinweis { min-height: 1.3em; font-size: 13px; color: #8c86b3; letter-spacing: 0.06em; text-align: center; }
+  .falsch #hinweis { color: #ff8da1; }
+</style>
+</head>
+<body>
+<div class="blume" aria-hidden="true">🌸</div>
+<label for="pin">pin</label>
+<input id="pin" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off" autocorrect="off"
+       autocapitalize="off" spellcheck="false" enterkeyhint="go" autofocus>
+<div id="hinweis" role="status" aria-live="polite"></div>
+<script>
+"use strict";
+(function () {
+  const feld = document.getElementById("pin"), hinweis = document.getElementById("hinweis");
+  // das verschluesselte Geschenk laedt schon, waehrend die PIN eingegeben wird
+  const daten = fetch("geschenk.bin", { cache: "no-cache" }).then(r => {
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return r.arrayBuffer();
+  });
+  daten.catch(() => {});
+  let pruefe = false;
+
+  async function oeffnen(pin) {
+    let buf;
+    try { buf = new Uint8Array(await daten); }
+    catch (e) { hinweis.textContent = "konnte nicht laden – bitte neu laden"; return false; }
+    // Aufbau: "GSK1", Runden (4 Byte), Salz (16), IV (12), dann die verschluesselten Daten (mit Pruefsumme)
+    const kopf = new TextDecoder().decode(buf.subarray(0, 4));
+    if (kopf !== "GSK1") { hinweis.textContent = "konnte nicht laden – bitte neu laden"; return false; }
+    const runden = new DataView(buf.buffer, buf.byteOffset + 4, 4).getUint32(0);
+    const salz = buf.subarray(8, 24), iv = buf.subarray(24, 36), inhalt = buf.subarray(36);
+    const roh = await crypto.subtle.importKey("raw", new TextEncoder().encode(pin), "PBKDF2", false, ["deriveKey"]);
+    const schluessel = await crypto.subtle.deriveKey({ name: "PBKDF2", salt: salz, iterations: runden, hash: "SHA-256" },
+                                                     roh, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+    let klar;
+    try { klar = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, schluessel, inhalt); }
+    catch (e) { return null; }   // falsche PIN
+    const html = new TextDecoder().decode(klar);
+    document.body.classList.add("auf");
+    await new Promise(r => setTimeout(r, 450));
+    document.open(); document.write(html); document.close();
+    return true;
+  }
+
+  async function versuchen() {
+    const pin = feld.value.replace(/\D/g, "");
+    if (pin.length < 4 || pruefe) return;
+    if (!window.crypto || !crypto.subtle) { hinweis.textContent = "dieser browser kann das leider nicht öffnen"; return; }
+    pruefe = true; feld.disabled = true; document.body.classList.remove("falsch");
+    hinweis.textContent = "öffnet …";
+    const ok = await oeffnen(pin);
+    if (ok) return;
+    pruefe = false; feld.disabled = false;
+    if (ok === null) {
+      void document.body.offsetWidth;   // (Wackeln neu starten)
+      document.body.classList.add("falsch");
+      hinweis.textContent = "nicht ganz – nochmal";
+      feld.value = "";
+    }
+    feld.focus();
+  }
+
+  feld.addEventListener("input", () => {
+    feld.value = feld.value.replace(/\D/g, "").slice(0, 4);
+    if (feld.value.length < 4) { document.body.classList.remove("falsch"); if (!pruefe) hinweis.textContent = ""; }
+    versuchen();
+  });
+  feld.addEventListener("keydown", e => { if (e.key === "Enter") versuchen(); });
+  document.addEventListener("click", () => { if (!pruefe) feld.focus(); });
+})();
+</script>
+</body>
+</html>
